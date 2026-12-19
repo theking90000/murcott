@@ -3237,6 +3237,7 @@ dependencies = [
  "chrono",
  "eframe",
  "egui_extras",
+ "fastrand",
  "libp2p",
  "lofty",
  "prost",

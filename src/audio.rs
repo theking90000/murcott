@@ -34,7 +34,7 @@ impl AudioPlayer {
 
     pub fn play_file(&self, path: &Path) -> Result<()> {
         let Some(backend) = &self.backend else {
-            return Ok(());
+            anyhow::bail!("No audio output available");
         };
         let file = File::open(path)?;
         let source = Decoder::try_from(file)?;
