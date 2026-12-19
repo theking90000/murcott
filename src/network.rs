@@ -1,12 +1,12 @@
 use std::{
     collections::{HashMap, HashSet},
-    ffi::OsStr,
     fs,
-    io::{Read as _, Seek as _, SeekFrom, Write as _},
+    io::{ErrorKind, Read as _, Seek as _, SeekFrom, Write as _},
     path::{Path, PathBuf},
     time::Duration,
 };
 
+use anyhow::{Context as _, ensure};
 use eframe::egui;
 use libp2p::{
     PeerId, StreamProtocol, Swarm, SwarmBuilder,
@@ -19,6 +19,9 @@ use libp2p::{
     },
     swarm::{NetworkBehaviour, SwarmEvent},
 };
+use lofty::{file::FileType, probe::Probe};
+use rodio::Decoder;
+use tempfile::NamedTempFile;
 use tokio::sync::mpsc;
 
 use crate::{
@@ -102,89 +105,65 @@ struct ActiveDownload {
     peer: PeerId,
     song: music::Song,
     chunk_index: u32,
-    temp_path: PathBuf,
-    final_path: PathBuf,
-    file: fs::File,
+    file: NamedTempFile,
+    file_type: FileType,
     hasher: blake3::Hasher,
     received_bytes: u64,
 }
 
 impl ActiveDownload {
     fn start(peer: PeerId, song: music::Song, dest_dir: &Path) -> anyhow::Result<Self> {
-        let file_name = sanitize_file_name(&song.file_name)?;
-        fs::create_dir_all(dest_dir)?;
-
-        let final_path = unique_dest_path(dest_dir, &file_name);
-        let temp_path = temp_part_path(dest_dir, &file_name, &song.hash);
-        let file = fs::File::create(&temp_path)?;
+        ensure!(
+            !song.file_name.contains(['/', '\\', ':', '\0']),
+            "Invalid song file name"
+        );
+        let file_type =
+            FileType::from_path(&song.file_name).context("Unsupported audio extension")?;
+        ensure!(song.size_bytes > 0, "Empty file");
+        blake3::Hash::from_hex(&song.hash)?;
 
         Ok(Self {
             peer,
             song,
             chunk_index: 0,
-            temp_path,
-            final_path,
-            file,
+            file: NamedTempFile::new_in(dest_dir)?,
+            file_type,
             hasher: blake3::Hasher::new(),
             received_bytes: 0,
         })
     }
 
-    fn write_chunk(&mut self, data: &[u8]) -> anyhow::Result<()> {
-        self.file.write_all(data)?;
-        self.hasher.update(data);
-        let chunk_len = u64::try_from(data.len())?;
-        self.received_bytes = self.received_bytes.saturating_add(chunk_len);
+    fn write_chunk(&mut self, chunk: &music::MusicResponse) -> anyhow::Result<()> {
+        let remaining = self.song.size_bytes - self.received_bytes;
+        let size = u64::try_from(chunk.data.len())?;
+        ensure!(
+            size == remaining.min(CHUNK_SIZE) && chunk.is_last == (size == remaining),
+            "Unexpected size or end of download"
+        );
+        self.file.write_all(&chunk.data)?;
+        self.hasher.update(&chunk.data);
+        self.received_bytes += size;
         Ok(())
     }
 
-    fn finish(self) -> anyhow::Result<PathBuf> {
-        let Self {
-            song,
-            temp_path,
-            final_path,
-            mut file,
-            hasher,
-            ..
-        } = self;
+    fn finish(mut self) -> anyhow::Result<PathBuf> {
+        ensure!(
+            self.hasher.finalize().to_hex().as_str() == self.song.hash,
+            "Integrity check failed for {}",
+            self.song.file_name
+        );
+        self.file.flush()?;
 
-        if let Err(err) = file.flush() {
-            drop(file);
-            let _ = fs::remove_file(&temp_path);
-            return Err(err.into());
-        }
-        drop(file);
+        // Check both the library reader and the player before exposing the file.
+        Probe::open(self.file.path())?
+            .set_file_type(self.file_type)
+            .read()?;
+        ensure!(
+            Decoder::try_from(self.file.reopen()?)?.next().is_some(),
+            "No audio samples"
+        );
 
-        let actual_hash = hasher.finalize().to_hex().to_string();
-        if actual_hash != song.hash {
-            let _ = fs::remove_file(&temp_path);
-            anyhow::bail!("Integrity check failed for {}", song.file_name);
-        }
-
-        let target_path = if final_path.exists()
-            && let (Some(parent), Some(name)) = (
-                final_path.parent(),
-                final_path.file_name().and_then(OsStr::to_str),
-            ) {
-            unique_dest_path(parent, name)
-        } else {
-            final_path
-        };
-
-        if let Err(err) = fs::rename(&temp_path, &target_path) {
-            let _ = fs::remove_file(&temp_path);
-            return Err(err.into());
-        }
-
-        Ok(target_path)
-    }
-
-    fn abort(self) {
-        let Self {
-            temp_path, file, ..
-        } = self;
-        drop(file);
-        let _ = fs::remove_file(temp_path);
+        save_song(self.file, &self.song.file_name)
     }
 }
 
@@ -210,46 +189,22 @@ impl NetworkState {
     }
 }
 
-fn sanitize_file_name(raw_name: &str) -> anyhow::Result<String> {
-    let candidate = raw_name.rsplit(['/', '\\']).next().unwrap_or_default();
-    let clean = Path::new(candidate)
-        .file_name()
-        .and_then(OsStr::to_str)
-        .filter(|name| !name.is_empty())
-        .ok_or_else(|| anyhow::anyhow!("Invalid file name: {raw_name}"))?;
-    Ok(clean.to_string())
-}
+fn save_song(mut file: NamedTempFile, name: &str) -> anyhow::Result<PathBuf> {
+    let (stem, extension) = name.rsplit_once('.').context("Missing file extension")?;
+    let mut path = file.path().with_file_name(name);
+    let mut suffix = 1;
 
-fn unique_dest_path(dest_dir: &Path, file_name: &str) -> PathBuf {
-    let initial = dest_dir.join(file_name);
-    if !initial.exists() {
-        return initial;
-    }
-
-    let path = Path::new(file_name);
-    let stem = path
-        .file_stem()
-        .and_then(OsStr::to_str)
-        .unwrap_or(file_name);
-    let extension = path.extension().and_then(OsStr::to_str);
-
-    for suffix in 1_u32.. {
-        let candidate_name = extension.map_or_else(
-            || format!("{stem} ({suffix})"),
-            |ext| format!("{stem} ({suffix}).{ext}"),
-        );
-        let candidate = dest_dir.join(candidate_name);
-        if !candidate.exists() {
-            return candidate;
+    loop {
+        match file.persist_noclobber(&path) {
+            Ok(_) => return Ok(path),
+            Err(err) if err.error.kind() == ErrorKind::AlreadyExists => {
+                file = err.file;
+                path.set_file_name(format!("{stem} ({suffix}).{extension}"));
+                suffix += 1;
+            }
+            Err(err) => return Err(err.into()),
         }
     }
-
-    initial
-}
-
-fn temp_part_path(dest_dir: &Path, file_name: &str, hash: &str) -> PathBuf {
-    let short_hash: String = hash.chars().take(8).collect();
-    dest_dir.join(format!("{file_name}.{short_hash}.part"))
 }
 
 fn read_song_chunk(path: &Path, chunk_index: u32) -> anyhow::Result<(Vec<u8>, bool)> {
@@ -348,7 +303,18 @@ fn handle_event(
                     request_response::Message::Response {
                         request_id,
                         response,
-                    } => handle_response(swarm, peer, request_id, response, state),
+                    } => {
+                        if !matches!(response.body, Some(music::response::Body::MusicResponse(_)))
+                            && let Some(download) = state.downloads.remove(&request_id)
+                        {
+                            state.emit(Event::DownloadFailed {
+                                hash: download.song.hash,
+                                error: "Expected a music chunk".into(),
+                            });
+                        } else {
+                            handle_response(swarm, peer, request_id, response, state);
+                        }
+                    }
                 },
                 request_response::Event::OutboundFailure {
                     request_id, error, ..
@@ -374,10 +340,8 @@ fn handle_outbound_failure(
     let Some(download) = state.downloads.remove(&request_id) else {
         return;
     };
-    let hash = download.song.hash.clone();
-    download.abort();
     state.emit(Event::DownloadFailed {
-        hash,
+        hash: download.song.hash,
         error: error.to_string(),
     });
 }
@@ -488,11 +452,9 @@ fn handle_music_response(
         return;
     };
 
-    if let Err(err) = download.write_chunk(&response.data) {
-        let hash = download.song.hash.clone();
-        download.abort();
+    if let Err(err) = download.write_chunk(response) {
         state.emit(Event::DownloadFailed {
-            hash,
+            hash: download.song.hash,
             error: err.to_string(),
         });
         return;
@@ -511,10 +473,8 @@ fn handle_music_response(
     }
 
     let Some(next_chunk) = download.chunk_index.checked_add(1) else {
-        let hash = download.song.hash.clone();
-        download.abort();
         state.emit(Event::DownloadFailed {
-            hash,
+            hash: download.song.hash,
             error: "Chunk index overflow".to_string(),
         });
         return;
