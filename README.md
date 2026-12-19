@@ -11,16 +11,24 @@ Download the latest binaries from the [latest successful workflow run](https://n
 | Linux (musl) | [x86_64](https://nightly.link/Imbwbl/murcott/workflows/build/main/build-musllinux-x86_64.zip) · [i686](https://nightly.link/Imbwbl/murcott/workflows/build/main/build-musllinux-i686.zip) · [aarch64](https://nightly.link/Imbwbl/murcott/workflows/build/main/build-musllinux-aarch64.zip) · [armv7](https://nightly.link/Imbwbl/murcott/workflows/build/main/build-musllinux-armv7.zip) |
 | macOS | [Apple Silicon (aarch64)](https://nightly.link/Imbwbl/murcott/workflows/build/main/build-macos-aarch64.zip) · [Intel (x86_64)](https://nightly.link/Imbwbl/murcott/workflows/build/main/build-macos-x86_64.zip) |
 
+## Using murcott
+
+1. Choose a writable music folder. Murcott shares the tracks in this folder and its subfolders with other users on your local network.
+2. Open **File → Add music** or drop audio files into the window to copy them into the library. Double-click a track to play it.
+3. Drag a song from **Local artists** onto the track list or right-click it and choose **Add to playlist**. Next follows this playlist until you clear it or quit.
+4. Open **Network search** to find music on the same network. Click a user to browse their library, then **Download** to keep a local copy. You can change the download folder in **File → Settings**.
+
+See the UX/UI analysis for the [standalone player](doc/analyse-ux-ui-standalone.md) and the [connected player](doc/analyse-ux-ui-connected.md).
+
 ## Building
 
-murcott is written in Rust, so you first need to install the [Rust toolchain](https://rustup.rs/). Once installed, run the following commands to build and launch it:
+Install the [Rust toolchain](https://rustup.rs/) and Git. On Debian or Ubuntu, install the build tools and ALSA development files first.
 
-Install [BoringSSL build dependencies](https://github.com/google/boringssl/blob/master/BUILDING.md#build-prerequisites) cause i'm using [wreq](https://github.com/0x676e67/wreq#building)
 ```sh
-sudo apt install build-essential cmake perl pkg-config libclang-dev libasound2-dev musl-tools git -y
+sudo apt install build-essential pkg-config libasound2-dev git
 ```
 
-*Note: if you can't manage to build it yourself you can use the [workflow file](./.github/workflows/build.yml)*
+Build and launch the player from the repository root.
 
 ```sh
 git clone https://github.com/Imbwbl/murcott.git
@@ -31,7 +39,7 @@ cargo build --release
 
 *Note: You may want to install the toolchain with MSYS2 if you run into issues.*
 
-You can also run it in debug mode with:
+For a debug build, use Cargo directly.
 
 ```sh
 cargo run
@@ -71,7 +79,7 @@ We also needed to add P2P downloads, which is a great way to let everyone share 
 I'm using Rust because it's reliable and fun to learn.
 For this project, it's interesting to use a different language from the others to test compatibility.
 
-I'm also building the P2P server. *What is a P2P server?* You need a server to know who is connected to the network and to ask who has which file. The P2P part is downloading files directly between two clients.
+Murcott uses libp2p to discover other players on the local network with mDNS. Each player serves its own catalogue and sends requested audio directly over QUIC. Murcott encodes the [request and response types](proto/music.proto) as CBOR.
 
 ### Learning objectives
 
