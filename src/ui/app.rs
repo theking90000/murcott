@@ -267,6 +267,7 @@ impl MurcottApp {
         } else {
             self.songs.push(song);
         }
+        song::sort_songs(&mut self.songs);
         self.library_changed();
     }
 

@@ -5,7 +5,7 @@ use std::{borrow, fs};
 
 use lofty::file::{AudioFile as _, TaggedFileExt as _};
 use lofty::probe::Probe;
-use lofty::tag::Accessor as _;
+use lofty::tag::Accessor;
 
 use crate::music;
 
@@ -16,6 +16,7 @@ pub struct Song {
     pub title: String,
     pub artist: String,
     pub album: String,
+    pub year: Option<u16>,
     pub length_secs: u64,
     pub size_bytes: u64,
     pub filename: String,
@@ -34,6 +35,17 @@ impl Song {
             size_bytes: self.size_bytes,
         }
     }
+}
+
+pub fn sort_songs(songs: &mut [Song]) {
+    songs.sort_by(|left, right| {
+        left.artist
+            .cmp(&right.artist)
+            .then_with(|| left.album.cmp(&right.album))
+            .then_with(|| left.track.cmp(&right.track))
+            .then_with(|| left.title.cmp(&right.title))
+            .then_with(|| left.path.cmp(&right.path))
+    });
 }
 
 pub fn search_songs(songs: &[Song], query: &str) -> Vec<Song> {
@@ -67,6 +79,7 @@ pub fn get_songs(path: &Path, imports: &HashMap<PathBuf, String>) -> Vec<Song> {
         }
     }
     collect_songs(path, &mut songs);
+    sort_songs(&mut songs);
     songs
 }
 
@@ -108,31 +121,26 @@ pub fn parse_song(path: &Path) -> Option<Song> {
 
     let length_secs = tagged_file.properties().duration().as_secs();
 
-    let Some(tag) = tagged_file
+    let tag = tagged_file
         .primary_tag()
-        .or_else(|| tagged_file.first_tag())
-    else {
-        return Some(Song {
-            hash,
-            track: 0,
-            title: filename.clone(),
-            artist: String::new(),
-            album: String::new(),
-            length_secs,
-            size_bytes,
-            filename,
-            path: path.to_path_buf(),
-        });
-    };
-
+        .or_else(|| tagged_file.first_tag());
     Some(Song {
         hash,
-        track: tag.track().unwrap_or(0),
+        track: tag.and_then(Accessor::track).unwrap_or_default(),
         title: tag
-            .title()
+            .and_then(Accessor::title)
+            .filter(|title| !title.trim().is_empty())
             .map_or_else(|| filename.clone(), borrow::Cow::into_owned),
-        artist: tag.artist().map_or_default(borrow::Cow::into_owned),
-        album: tag.album().map_or_default(borrow::Cow::into_owned),
+        artist: tag
+            .and_then(Accessor::artist)
+            .map_or_default(borrow::Cow::into_owned),
+        album: tag
+            .and_then(Accessor::album)
+            .map_or_default(borrow::Cow::into_owned),
+        year: tag
+            .and_then(Accessor::date)
+            .map(|date| date.year)
+            .filter(|year| *year != 0),
         length_secs,
         size_bytes,
         filename,
