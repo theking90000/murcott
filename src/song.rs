@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::{borrow, fs};
+use std::{borrow, fs, io};
+
+use anyhow::{Context as _, ensure};
 
 use lofty::file::{AudioFile as _, TaggedFileExt as _};
 use lofty::probe::Probe;
@@ -146,4 +148,26 @@ pub fn parse_song(path: &Path) -> Option<Song> {
         filename,
         path: path.to_path_buf(),
     })
+}
+
+pub fn import_song(source: &Path, folder: &Path, songs: &[Song]) -> anyhow::Result<Song> {
+    ensure!(source.is_file(), "Choose an audio file");
+    let mut song = parse_song(source).context("Unsupported or unreadable audio")?;
+    ensure!(
+        !songs.iter().any(|local| local.hash == song.hash),
+        "Already in the library"
+    );
+
+    if !source.starts_with(folder) {
+        let destination = folder.join(source.file_name().context("Missing file name")?);
+        ensure!(
+            !destination.exists(),
+            "A file with this name already exists"
+        );
+        let mut copy = tempfile::NamedTempFile::new_in(folder)?;
+        io::copy(&mut fs::File::open(source)?, &mut copy)?;
+        copy.persist_noclobber(&destination)?;
+        song.path = destination;
+    }
+    Ok(song)
 }
