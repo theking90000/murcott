@@ -20,6 +20,7 @@ pub enum Repeat {
 
 pub enum DownloadStatus {
     InProgress {
+        title: String,
         received_bytes: u64,
         total_bytes: u64,
     },
@@ -319,13 +320,15 @@ impl MurcottApp {
                     received_bytes,
                     total_bytes,
                 } => {
-                    self.downloads.insert(
-                        hash,
-                        DownloadStatus::InProgress {
-                            received_bytes,
-                            total_bytes,
-                        },
-                    );
+                    if let Some(DownloadStatus::InProgress {
+                        received_bytes: received,
+                        total_bytes: total,
+                        ..
+                    }) = self.downloads.get_mut(&hash)
+                    {
+                        *received = received_bytes;
+                        *total = total_bytes;
+                    }
                 }
                 network::Event::DownloadFinished { hash, path } => {
                     if let Some(new_song) = song::parse_song(&path)
@@ -348,7 +351,12 @@ impl MurcottApp {
                     }
                 }
                 network::Event::DownloadFailed { hash, error } => {
-                    self.downloads.insert(hash, DownloadStatus::Failed(error));
+                    if let Some(DownloadStatus::InProgress { title, .. }) =
+                        self.downloads.get(&hash)
+                    {
+                        let message = format!("{title}: {error}");
+                        self.downloads.insert(hash, DownloadStatus::Failed(message));
+                    }
                 }
             }
         }
@@ -386,6 +394,7 @@ impl eframe::App for MurcottApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.handle_network_events();
+        ui::downloads::transfers(self, ui);
 
         if self.songs_path.is_none() {
             ui::welcome::build(self, ui);
