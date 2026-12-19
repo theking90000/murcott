@@ -51,9 +51,19 @@ fn track_details(row: &mut TableRow<'_, '_>, song: &Song) {
 }
 
 pub fn build(app: &mut MurcottApp, ui: &mut egui::Ui) {
-    let songs = &app.songs;
     let mut clicked_song = None;
-    egui::CentralPanel::default().show(ui, |ui| {
+    let mut edit = None;
+    let panel = egui::CentralPanel::default().show(ui, |ui| {
+        playlist_bar(app, ui);
+        if app.show_playlist && app.playlist.is_empty() {
+            ui.label("Empty playlist");
+            return;
+        }
+        let songs = if app.show_playlist {
+            &app.playlist
+        } else {
+            &app.songs
+        };
         egui::ScrollArea::horizontal()
             .id_salt("songs_horizontal_scroll")
             .show(ui, |ui| {
@@ -94,15 +104,58 @@ pub fn build(app: &mut MurcottApp, ui: &mut egui::Ui) {
 
                             track_details(&mut row, song);
 
-                            if row.response().double_clicked() {
-                                clicked_song = Some(row_index);
+                            let response = row.response();
+                            if response.double_clicked() {
+                                clicked_song = Some(song.clone());
                             }
+                            response.context_menu(|ui| {
+                                let label = if app.show_playlist {
+                                    "Remove from playlist"
+                                } else {
+                                    "Add to playlist"
+                                };
+                                if ui.button(label).clicked() {
+                                    edit = Some(row_index);
+                                    ui.close();
+                                }
+                            });
                         });
                     });
             });
     });
 
-    if let Some(index) = clicked_song {
-        app.play_song(index);
+    if let Some(song) = clicked_song {
+        app.play(song);
     }
+    if let Some(index) = edit {
+        if app.show_playlist {
+            app.playlist.remove(index);
+        } else {
+            app.add_to_playlist(app.songs[index].clone());
+        }
+    }
+    if let Some(song) = panel.response.dnd_release_payload::<Song>() {
+        app.add_to_playlist((*song).clone());
+    }
+}
+
+fn playlist_bar(app: &mut MurcottApp, ui: &mut egui::Ui) {
+    ui.horizontal(|ui| {
+        ui.selectable_value(&mut app.show_playlist, false, "Library");
+        ui.selectable_value(
+            &mut app.show_playlist,
+            true,
+            format!("Playlist ({})", app.playlist.len()),
+        );
+        if app.show_playlist && !app.playlist.is_empty() && ui.button("Clear playlist").clicked() {
+            app.playlist.clear();
+        }
+        if egui::DragAndDrop::has_payload_of_type::<Song>(ui.ctx()) {
+            ui.strong("Drop here to add to the playlist");
+        } else if app.playlist.is_empty() {
+            ui.weak("Drag a song here or right-click a track to add it");
+        } else if !app.show_playlist {
+            ui.weak("Next follows the playlist");
+        }
+    });
 }
