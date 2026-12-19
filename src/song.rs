@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::{borrow, fs};
@@ -52,28 +53,39 @@ pub fn search_songs(songs: &[Song], query: &str) -> Vec<Song> {
         .collect()
 }
 
-pub fn get_songs(path: &Path) -> Vec<Song> {
+pub fn get_songs(path: &Path, imports: &HashMap<PathBuf, String>) -> Vec<Song> {
     let mut songs = Vec::new();
+    // Only re-share the files we downloaded, never the whole download folder.
+    for (file, hash) in imports {
+        if !file.starts_with(path)
+            && file.is_file()
+            && !file.is_symlink()
+            && let Some(song) = parse_song(file)
+            && song.hash == *hash
+        {
+            songs.push(song);
+        }
+    }
     collect_songs(path, &mut songs);
     songs
 }
 
 fn collect_songs(path: &Path, songs: &mut Vec<Song>) {
-    if path.is_dir() {
-        let Ok(entries) = fs::read_dir(path) else {
-            return;
-        };
-
-        for entry in entries.flatten() {
-            collect_songs(&entry.path(), songs);
-        }
+    let Ok(entries) = fs::read_dir(path) else {
         return;
-    }
-
-    if path.is_file()
-        && let Some(song) = parse_song(path)
-    {
-        songs.push(song);
+    };
+    for entry in entries.flatten() {
+        // Skip symlinks so a shared folder cannot lead outside the library.
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() {
+            collect_songs(&entry.path(), songs);
+        } else if kind.is_file()
+            && let Some(song) = parse_song(&entry.path())
+        {
+            songs.push(song);
+        }
     }
 }
 

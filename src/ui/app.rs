@@ -90,7 +90,6 @@ impl Browser {
 }
 
 pub struct MurcottApp {
-    pub welcome: bool,
     pub show_settings: bool,
     pub browser: Browser,
     _rt: runtime::Runtime,
@@ -99,6 +98,9 @@ pub struct MurcottApp {
     pub downloads: HashMap<String, DownloadStatus>,
     pub songs: Vec<song::Song>,
     pub songs_path: Option<PathBuf>,
+    pub download_path: Option<PathBuf>,
+    pub imports: HashMap<PathBuf, String>,
+    pub folder_error: Option<String>,
     pub keypair: Keypair,
     pub progress: f32,
     pub prev_volume: f32,
@@ -109,10 +111,6 @@ pub struct MurcottApp {
 
 impl MurcottApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        // Customize egui here with cc.egui_ctx.set_fonts and cc.egui_ctx.set_global_style.
-        // Restore app state using cc.storage (requires the "persistence" feature).
-        // Use the cc.gl (a glow::Context) to create graphics shaders and buffers that you can use
-        // for e.g. egui::PaintCallback.
         let rt = runtime::Runtime::new().expect("Failed to create the tokio runtime");
         let songs_path: Option<PathBuf> = env::var_os("MURCOTT_SONGS_PATH")
             .map(PathBuf::from)
@@ -120,9 +118,19 @@ impl MurcottApp {
                 cc.storage
                     .and_then(|storage| eframe::get_value(storage, "murcott.songs_path"))
             });
+        let folder_error = songs_path.as_deref().and_then(ui::settings::folder_error);
+        let songs_path = songs_path.filter(|_| folder_error.is_none());
+        let download_path = cc
+            .storage
+            .and_then(|storage| eframe::get_value(storage, "murcott.download_path"))
+            .unwrap_or_default();
+        let imports = cc
+            .storage
+            .and_then(|storage| eframe::get_value(storage, "murcott.imports"))
+            .unwrap_or_default();
         let songs = songs_path
             .as_ref()
-            .map_or_else(Vec::new, |path| song::get_songs(path.as_path()));
+            .map_or_else(Vec::new, |path| song::get_songs(path, &imports));
 
         let keypair = cc
             .storage
@@ -148,7 +156,6 @@ impl MurcottApp {
         });
 
         Self {
-            welcome: false,
             show_settings: false,
             browser: Browser::default(),
             _rt: rt,
@@ -157,6 +164,9 @@ impl MurcottApp {
             downloads: HashMap::new(),
             songs,
             songs_path,
+            download_path,
+            imports,
+            folder_error,
             keypair,
             progress: 0.0,
             prev_volume: 0.0,
@@ -225,9 +235,23 @@ impl MurcottApp {
                     );
                 }
                 network::Event::DownloadFinished { hash, path } => {
-                    self.downloads.insert(hash, DownloadStatus::Finished);
-                    if let Some(new_song) = song::parse_song(&path) {
+                    if let Some(new_song) = song::parse_song(&path)
+                        && new_song.hash == hash
+                    {
+                        if self
+                            .songs_path
+                            .as_ref()
+                            .is_some_and(|root| !path.starts_with(root))
+                        {
+                            self.imports.insert(path, hash.clone());
+                        }
                         self.add_song(new_song);
+                        self.downloads.insert(hash, DownloadStatus::Finished);
+                    } else {
+                        self.downloads.insert(
+                            hash,
+                            DownloadStatus::Failed("Cannot open downloaded song".into()),
+                        );
                     }
                 }
                 network::Event::DownloadFailed { hash, error } => {
@@ -259,6 +283,8 @@ impl eframe::App for MurcottApp {
         if let Some(path) = &self.songs_path {
             eframe::set_value(storage, "murcott.songs_path", path);
         }
+        eframe::set_value(storage, "murcott.download_path", &self.download_path);
+        eframe::set_value(storage, "murcott.imports", &self.imports);
         if let Ok(bytes) = self.keypair.to_protobuf_encoding() {
             eframe::set_value(storage, "murcott.keypair", &bytes);
         }
@@ -268,7 +294,6 @@ impl eframe::App for MurcottApp {
         self.handle_network_events();
 
         if self.songs_path.is_none() {
-            self.welcome = true;
             ui::welcome::build(self, ui);
             return;
         }
